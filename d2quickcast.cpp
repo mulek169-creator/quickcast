@@ -24,7 +24,7 @@ static bool g_restore = true;
 static bool g_swapBack[12], g_oneShot[12];  // klawisze F1-F12: zamiana broni z powrotem / jeden rzut
 static int  g_swapDelayMs = 500;
 static int  g_skillBeforeSwap = 0;   // 0 = nic; np. 2 = Throw (ustawiany na drugim zestawie przed powrotem)
-static bool g_leftQuick = false;   // quick cast tez dla skilli lewej reki (domyslnie wylaczony)
+static bool g_leftQuick = true;    // quick cast tez dla skilli lewej reki (domyslnie wylaczony)
 static int  g_holdDelayMs = 150;
 static FILE* g_log;
 
@@ -103,28 +103,42 @@ static int AnyFDown() {
 }
 
 static DWORD WINAPI Worker(LPVOID) {
-    int stableL = -1, stableR = -1;   // ostatnie "spokojne" skille (gdy zaden F nie jest wcisniety)
+    // h: 0 = lewa reka, 1 = prawa reka
+    int  seen[2] = {-1, -1};          // ostatnio widziany skill (gdy zaden F nie jest wcisniety)
+    int  home[2] = {-1, -1};          // skill, do ktorego wracamy po quick castcie
+    bool pending[2] = {false, false}; // powrot wyslany, czekamy na potwierdzenie z serwera
+    int  tries[2] = {0, 0};
+    DWORD lastSend[2] = {0, 0};
     bool lastLeft[12] = {false};      // pamiec: ktora reka dla danego F (gdy skill sie nie zmienil)
     bool known[12] = {false};         // czy znamy juz reke dla danego F
-    int stableWS = -1;                // zestaw broni przed wcisnieciem F
+    int  stableWS = -1;               // zestaw broni przed wcisnieciem F
     for (;;) {
         Sleep(5);
         if (!InGame() || !GameFocused()) continue;
 
         int f = AnyFDown();
         if (!f) {
-            int l = SkillId(true), r = SkillId(false);
-            if (l >= 0) stableL = l;
-            if (r >= 0) stableR = r;
+            // spoczynek: pilnuj powrotu skilla (nieblokujaco, wiec szybkie klikanie nic nie gubi)
+            for (int h = 0; h < 2; h++) {
+                int cur = SkillId(h == 0);
+                if (cur >= 0) seen[h] = cur;
+                if (pending[h]) {
+                    if (cur == home[h]) pending[h] = false;
+                    else if (cur >= 0 && GetTickCount() - lastSend[h] > 200) {
+                        if (++tries[h] > 6) { pending[h] = false; home[h] = cur; Log("rezygnuje z powrotu (%s), nowy skill=%d", h == 0 ? "lewa" : "prawa", cur); }
+                        else { SelectSkill(home[h], h == 0); lastSend[h] = GetTickCount(); Log("ponawiam powrot %s skill=%d", h == 0 ? "lewy" : "prawy", home[h]); }
+                    }
+                } else if (cur >= 0) home[h] = cur;
+            }
             stableWS = WeapSet();
             continue;
         }
 
         // F wcisniete: poczekaj, az gra zmieni skill na lewej albo prawej rece
-        int prevL = stableL, prevR = stableR;
+        int prevL = seen[0], prevR = seen[1];
         bool left = lastLeft[f - 1];
         bool changed = false;
-        Log("F%d wcisniete, przed: L=%d R=%d", f, prevL, prevR);
+        Log("F%d wcisniete, przed: L=%d R=%d (dom: L=%d R=%d)", f, prevL, prevR, home[0], home[1]);
         DWORD t0 = GetTickCount();
         while ((int)(GetTickCount() - t0) < g_holdDelayMs) {
             if (g_swapBack[f - 1] && stableWS >= 0 && WeapSet() != stableWS) {
@@ -151,6 +165,7 @@ static DWORD WINAPI Worker(LPVOID) {
             while (AnyFDown()) Sleep(10);
             continue;
         }
+        int h = left ? 0 : 1;
         Mouse(left ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_RIGHTDOWN);
         if (g_oneShot[f - 1]) Sleep(60);   // jeden rzut (buffy)
         else while ((GetAsyncKeyState(VK_F1 + f - 1) & 0x8000) && InGame()) Sleep(10);
@@ -167,19 +182,15 @@ static DWORD WINAPI Worker(LPVOID) {
             Log("F%d: zamiana broni z powrotem (zestaw %d)", f, stableWS);
         }
 
-        int prev = left ? prevL : prevR;
-        if (!swappedBack && g_restore && prev >= 0 && SkillId(left) != prev) {
+        // powrot do skilla "domowego" - nieblokujaco; pilnuje go petla spoczynku wyzej
+        int target = home[h];
+        if (!swappedBack && g_restore && target >= 0 && SkillId(left) != target) {
             Sleep(40);
-            SelectSkill(prev, left);
-            Log("przywrocono %s skill=%d", left ? "lewy" : "prawy", prev);
-            // poczekaj na potwierdzenie z serwera - inaczej przy szybkim klikaniu "poprzedni" skill
-            // zostalby zapamietany jako ten z klawisza F i zmienialby sie na stale
-            for (int i = 0; i < 150 && SkillId(left) != prev; i++) Sleep(5);
+            SelectSkill(target, left);
+            lastSend[h] = GetTickCount(); pending[h] = true; tries[h] = 0;
+            Log("przywracam %s skill=%d", left ? "lewy" : "prawy", target);
         }
-        // poczekaj az wszystkie F zostana puszczone, zanim zaczniemy od nowa
         while (AnyFDown()) Sleep(10);
-        stableL = prevL >= 0 ? prevL : SkillId(true);
-        stableR = prevR >= 0 ? prevR : SkillId(false);
     }
     return 0;
 }
@@ -187,7 +198,7 @@ static DWORD WINAPI Worker(LPVOID) {
 static DWORD WINAPI Init(LPVOID) {
     fopen_s(&g_log, "d2quickcast.log", "w");
     g_restore = GetPrivateProfileIntA("QuickCast", "RestorePrevious", 1, ".\\d2quickcast.ini") != 0;
-    g_leftQuick = GetPrivateProfileIntA("QuickCast", "LeftHandQuickCast", 0, ".\\d2quickcast.ini") != 0;
+    g_leftQuick = GetPrivateProfileIntA("QuickCast", "LeftHandQuickCast", 1, ".\\d2quickcast.ini") != 0;
     char buf[64];
     GetPrivateProfileStringA("QuickCast", "SwapBackKeys", "", buf, sizeof(buf), ".\\d2quickcast.ini"); ParseKeys(buf, g_swapBack);
     GetPrivateProfileStringA("QuickCast", "OneShotKeys", "", buf, sizeof(buf), ".\\d2quickcast.ini"); ParseKeys(buf, g_oneShot);
