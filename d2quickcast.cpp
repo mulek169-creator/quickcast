@@ -1,5 +1,5 @@
 // d2quickcast - quick cast w stylu D2R dla Diablo II 1.13d
-// F1-F12: wybierasz skill (robi to gra), DLL trzyma prawy przycisk myszy tak dlugo,
+// F1-F12: wybierasz skill (robi to gra), DLL trzyma prawy lub lewy przycisk myszy (zaleznie od reki skilla) tak dlugo,
 // jak trzymasz klawisz, a po puszczeniu wraca do poprzedniego skilla.
 // Zadne adresy w kodzie gry nie sa lataane - DLL tylko czyta pamiec i wysyla pakiet 0x3C.
 #include <windows.h>
@@ -29,14 +29,14 @@ static void Log(const char* fmt, ...) {
     fputc('\n', g_log); fflush(g_log);
 }
 
-// zwraca id prawego skilla albo -1
-static int RightSkillId() {
+// zwraca id skilla na wybranej rece (left=true: lewa, inaczej prawa) albo -1
+static int SkillId(bool left) {
     __try {
         BYTE* me = (BYTE*)g_getPlayer();
         if (!me) return -1;
         BYTE* info = *(BYTE**)(me + 0xA8);
         if (!info) return -1;
-        BYTE* sk = *(BYTE**)(info + 0x0C);
+        BYTE* sk = *(BYTE**)(info + (left ? 0x08 : 0x0C));
         if (!sk) return -1;
         BYTE* txt = *(BYTE**)sk;
         if (!txt) return -1;
@@ -49,10 +49,11 @@ static bool InGame() {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static void SelectRightSkill(int id) {
+static void SelectSkill(int id, bool left) {
     BYTE pkt[9] = {0};
     pkt[0] = 0x3C;
     *(WORD*)&pkt[1] = (WORD)id;
+    if (left) pkt[4] = 0x80;
     *(DWORD*)&pkt[5] = 0xFFFFFFFF;
     g_send(9, 1, pkt);
 }
@@ -78,36 +79,56 @@ static int AnyFDown() {
 }
 
 static DWORD WINAPI Worker(LPVOID) {
-    int stable = -1;      // ostatni "spokojny" prawy skill (gdy zaden F nie jest wcisniety)
+    int stableL = -1, stableR = -1;   // ostatnie "spokojne" skille (gdy zaden F nie jest wcisniety)
+    bool lastLeft[12] = {false};      // pamiec: ktora reka dla danego F (gdy skill sie nie zmienil)
+    bool known[12] = {false};         // czy znamy juz reke dla danego F
     for (;;) {
         Sleep(5);
         if (!InGame() || !GameFocused()) continue;
 
         int f = AnyFDown();
-        if (!f) { int s = RightSkillId(); if (s >= 0) stable = s; continue; }
+        if (!f) {
+            int l = SkillId(true), r = SkillId(false);
+            if (l >= 0) stableL = l;
+            if (r >= 0) stableR = r;
+            continue;
+        }
 
-        // F wcisniete: poczekaj az gra zmieni skill, potem trzymaj prawy przycisk
-        int prev = stable;
-        Log("F%d wcisniete, poprzedni skill=%d", f, prev);
+        // F wcisniete: poczekaj, az gra zmieni skill na lewej albo prawej rece
+        int prevL = stableL, prevR = stableR;
+        bool left = lastLeft[f - 1];
+        bool changed = false;
+        Log("F%d wcisniete, przed: L=%d R=%d", f, prevL, prevR);
         DWORD t0 = GetTickCount();
         while ((int)(GetTickCount() - t0) < g_holdDelayMs) {
-            int s = RightSkillId();
-            if (s >= 0 && s != prev) break;
+            int l = SkillId(true), r = SkillId(false);
+            if (l >= 0 && l != prevL) { left = true;  changed = true; break; }
+            if (r >= 0 && r != prevR) { left = false; changed = true; break; }
             Sleep(5);
         }
-        Log("skill po wyborze=%d", RightSkillId());
-        Mouse(MOUSEEVENTF_RIGHTDOWN);
-        while ((GetAsyncKeyState(VK_F1 + f - 1) & 0x8000) && InGame()) Sleep(10);
-        Mouse(MOUSEEVENTF_RIGHTUP);
+        if (changed) { lastLeft[f - 1] = left; known[f - 1] = true; }
+        else if (!known[f - 1]) {
+            // nie wiemy, ktora reka - nie klikamy na slepo (zeby nie rzucic zlego skilla)
+            Log("F%d: skill sie nie zmienil, reka nieznana - pomijam", f);
+            while (AnyFDown()) Sleep(10);
+            continue;
+        }
+        Log("F%d -> reka=%s, po wyborze: L=%d R=%d", f, left ? "lewa" : "prawa", SkillId(true), SkillId(false));
 
-        if (g_restore && prev >= 0 && RightSkillId() != prev) {
+        Mouse(left ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_RIGHTDOWN);
+        while ((GetAsyncKeyState(VK_F1 + f - 1) & 0x8000) && InGame()) Sleep(10);
+        Mouse(left ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_RIGHTUP);
+
+        int prev = left ? prevL : prevR;
+        if (g_restore && prev >= 0 && SkillId(left) != prev) {
             Sleep(40);
-            SelectRightSkill(prev);
-            Log("przywrocono skill=%d", prev);
+            SelectSkill(prev, left);
+            Log("przywrocono %s skill=%d", left ? "lewy" : "prawy", prev);
         }
         // poczekaj az wszystkie F zostana puszczone, zanim zaczniemy od nowa
         while (AnyFDown()) Sleep(10);
-        stable = prev >= 0 ? prev : RightSkillId();
+        stableL = prevL >= 0 ? prevL : SkillId(true);
+        stableR = prevR >= 0 ? prevR : SkillId(false);
     }
     return 0;
 }
@@ -115,7 +136,7 @@ static DWORD WINAPI Worker(LPVOID) {
 static DWORD WINAPI Init(LPVOID) {
     fopen_s(&g_log, "d2quickcast.log", "w");
     g_restore = GetPrivateProfileIntA("QuickCast", "RestorePrevious", 1, ".\\d2quickcast.ini") != 0;
-    g_holdDelayMs = GetPrivateProfileIntA("QuickCast", "SelectWaitMs", 150, ".\\d2quickcast.ini");
+    g_holdDelayMs = GetPrivateProfileIntA("QuickCast", "SelectWaitMs", 350, ".\\d2quickcast.ini");
     for (int i = 0; i < 600 && !(g_client = GetModuleHandleA("D2Client.dll")); i++) Sleep(100);
     for (int i = 0; i < 600 && !(g_net = GetModuleHandleA("D2Net.dll")); i++) Sleep(100);
     if (!g_client || !g_net) { Log("brak D2Client/D2Net"); return 0; }
